@@ -1,0 +1,731 @@
+---
+title: "R Notebook"
+output: html_notebook
+---
+
+
+```{r}
+#lets calculate the RSD first using QC samples
+#then filter features excceeding a defined threshhold 
+#next apply qc based robust spline correction
+#missing value imputation
+#normalization
+#transformation
+#pca is last before and after to show improvement of results
+
+#load libr
+library(BiocStyle)
+library(S4Vectors)
+library(SummarizedExperiment)
+library(ggplot2)
+library(reshape2)
+library(gridExtra)
+
+
+#we can use the same code as before in which we assign sample names to the data
+
+
+process_transposed_ms <- function(filepath) {
+  df <- read_csv(filepath)
+  
+  # Ensure the first column is named 'sample_id'
+  colnames(df)[1] <- "sample_id"
+  
+  df %>%
+    # Pivot all columns EXCEPT sample_id
+    pivot_longer(
+      cols = -sample_id,           
+      names_to = "mz", 
+      values_to = "intensity"
+    ) %>%
+    mutate(
+      # Convert mz to numeric since it was a column header (string)
+      mz = as.numeric(mz),
+      sample_type = case_when(
+        str_detect(sample_id, "_S")  ~ "Sheep",
+        str_detect(sample_id, "_C")  ~ "Cow",
+        str_detect(sample_id, "QC")  ~ "QC",
+        str_detect(sample_id, "_B")  ~ "Blank",
+        TRUE                         ~ "Unclassified"
+      )
+    ) %>%
+    filter(intensity > 0)
+}
+
+# Load both files
+proc_data <- process_transposed_ms("Galaxy1010-DataSetSampleFilter.csv")
+
+
+
+```
+```{r}
+# we are in a long format so we must us dplyr
+library(dplyr)
+library(ggplot2)
+
+#Calculate RSD and Filter for High Variance (>30%)
+plotdata_filtered <- proc_data %>%
+  group_by(mz, sample_type) %>%
+  summarise(
+    RSD = (sd(intensity, na.rm=TRUE) / mean(intensity, na.rm=TRUE)) * 100,
+    .groups = 'drop'
+  ) %>%
+  #Filter for features where RSD is greater than 30
+  filter(RSD > 30) %>%
+  mutate(
+    RSD = round(RSD, 1),
+    mz = factor(mz) # Convert to factor for categorical plotting
+  )
+
+# =Plotting the "Problem" Features
+ggplot(plotdata_filtered, aes(x = sample_type, y = mz, fill = RSD)) +
+  geom_tile(color = "white") + 
+  geom_text(aes(label = RSD), size = 3) +
+  # Using a gradient that highlights high RSD
+  scale_fill_gradient(low = "yellow", high = "red") +
+  labs(
+    title = "Features with High Variation (RSD > 30%)",
+    subtitle = "Showing only unstable m/z values",
+    x = "Sample Type",
+    y = "m/z Feature",
+    fill = "RSD %"
+  ) +
+  theme_minimal()
+```
+```{r}
+#the plot is very crowded and not really readable lets filter QC RSD >20 and plots those specific features across all groups to see if noise is systemic
+library(dplyr)
+library(ggplot2)
+
+#ID "Bad" Features based ONLY on QC stability
+bad_features <- proc_data %>%
+  group_by(mz) %>%
+  summarise(
+    qc_rsd = (sd(intensity[sample_type == "QC"], na.rm=TRUE) / 
+              mean(intensity[sample_type == "QC"], na.rm=TRUE)) * 100
+  ) %>%
+  filter(qc_rsd > 20) %>% # Standard metabolomics cutoff
+  pull(mz)
+
+# 2. Filter the main data to ONLY show these problematic features
+plotdata_qc_fail <- proc_data %>%
+  filter(mz %in% bad_features) %>%
+  group_by(mz, sample_type) %>%
+  summarise(
+    RSD = (sd(intensity, na.rm=TRUE) / mean(intensity, na.rm=TRUE)) * 100,
+    .groups = 'drop'
+  ) %>%
+  mutate(RSD = round(RSD, 0), mz = factor(mz))
+
+# 3. Plot (Removing geom_text if the list is still long)
+ggplot(plotdata_qc_fail, aes(x = sample_type, y = mz, fill = RSD)) +
+  geom_tile() + 
+  # We only add text if the list is short enough to be readable
+  (if(length(bad_features) < 50) geom_text(aes(label = RSD), size = 2.5)) +
+  scale_fill_gradient(low = "white", high = "firebrick") +
+  theme_minimal() +
+  theme(axis.text.y = element_text(size = 6)) + # Shrink y-axis labels
+  labs(title = "Technical Instability: Features failing QC RSD > 20%")
+
+```
+```{r}
+#filtering and reordering 
+
+plotdata_final <- plotdata_qc_fail %>%
+  # Create a sorting order based on QC values only
+  group_by(mz) %>%
+  mutate(order_val = RSD[sample_type == "QC"]) %>%
+  ungroup() %>%
+  mutate(mz = reorder(mz, order_val))
+
+# Plot without text labels for a cleaner look
+ggplot(plotdata_final, aes(x = sample_type, y = mz, fill = RSD)) +
+  geom_tile() + 
+  # Using a log scale helps visualize the difference between 30% and 200% RSD
+  scale_fill_gradient(low = "white", high = "firebrick", trans = "log10") +
+  theme_minimal() +
+  theme(
+    axis.text.y = element_blank(), # Remove y-labels if still too many
+    axis.ticks.y = element_blank(),
+    panel.grid = element_blank()
+  ) +
+  labs(title = "Feature Stability Profile",
+       subtitle = "Sorted by QC Variance | Log-scaled intensity",
+       fill = "RSD % (Log)")
+```
+```{r}
+#the plot is still busy, lets create a clean data object that deletes every mz that failed the qc check
+#create a vector of mz values that passed the test (QC RSD <= 20)
+good_mz_list <- proc_data %>%
+  group_by(mz) %>%
+  summarise(qc_rsd = (sd(intensity[sample_type == "QC"], na.rm=TRUE) / 
+                      mean(intensity[sample_type == "QC"], na.rm=TRUE)) * 100) %>%
+  filter(qc_rsd <= 20) %>%
+  pull(mz)
+
+#nowfilter your original data to keep only the good stuff
+proc_data_filtered <- proc_data %>%
+  filter(mz %in% good_mz_list)
+
+message(paste("Filtered out", length(unique(proc_data$mz)) - length(good_mz_list), "unstable features."))
+
+```
+```{r}
+#now we can perform rlsc 
+
+library(BiocStyle)
+library(S4Vectors)
+library(SummarizedExperiment)
+library(pmp)
+library(ggplot2)
+library(reshape2)
+library(gridExtra)
+
+library(dplyr)
+library(tidyr)
+library(pmp)
+
+# 1. Create the Wide Data correctly (81 rows, one for each sample)
+wide_data <- proc_data_filtered %>%
+  mutate(sample_id = as.numeric(gsub("[^0-9]", "", sample_id))) %>%
+  group_by(sample_id, sample_type, mz) %>%
+  summarise(intensity = max(intensity, na.rm = TRUE), .groups = "drop") %>%
+  arrange(sample_id) %>%
+  pivot_wider(names_from = mz, values_from = intensity)
+
+# 2. Extract metadata - THIS SHOULD BE 81
+sample_classes <- wide_data$sample_type
+order_vector <- 1:nrow(wide_data)
+batch_vector <- rep(1, nrow(wide_data))
+
+# 3. Create the numeric matrix (81 rows x M/Z columns)
+peak_matrix <- wide_data %>%
+  dplyr::select(-sample_id, -sample_type) %>%
+  as.matrix()
+
+# 4. TRANSPOSE the matrix if pmp expects Features as rows
+# Most pmp functions expect: Rows = Features, Columns = Samples
+peak_matrix_t <- t(peak_matrix) 
+
+# 5. Run QCRSC with the correctly oriented data
+# Note: check if QCRSC needs samples as rows or columns in your specific pmp version.
+# Usually, if your metadata is length 81, your matrix needs 81 columns.
+corrected_data <- QCRSC(
+  df = peak_matrix_t, 
+  batch = batch_vector,
+  order = order_vector,
+  classes = sample_classes,
+  qc_label = "QC"
+)
+
+# 6. Convert back - This should now have 81 columns
+corrected_df <- as.data.frame(t(corrected_data))
+corrected_df$sample_type <- sample_classes
+corrected_df$sample_id <- wide_data$sample_id
+```
+```{r}
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+
+# 1. Convert corrected matrix back to a data frame (81 rows, 1033 columns)
+# QCRSC output is usually transposed, so we flip it back to match our metadata
+corrected_df <- as.data.frame(t(corrected_data))
+
+# 2. Attach metadata (now perfectly aligned at 81 rows)
+corrected_df$sample_type <- wide_data$sample_type
+corrected_df$sample_id   <- wide_data$sample_id
+
+# 3. Pivot back to 'Long' format
+long_corrected <- corrected_df %>%
+  tidyr::pivot_longer(
+    cols = -c(sample_id, sample_type), 
+    names_to = "mz", 
+    values_to = "intensity"
+  )
+
+# 4. Calculate Corrected RSD% per feature/group
+plotdata_final <- long_corrected %>%
+  group_by(mz, sample_type) %>%
+  summarise(
+    RSD = (sd(intensity, na.rm=TRUE) / mean(intensity, na.rm=TRUE)) * 100,
+    .groups = 'drop'
+  ) %>%
+  mutate(RSD = round(RSD, 0))
+
+
+```
+
+```{r}
+# Filter for features that were in your original "High RSD" list to see the improvement
+plotdata_filtered <- plotdata_final %>%
+  filter(mz %in% unique(plotdata_qc_fail$mz)) %>%
+  mutate(mz = factor(mz))
+
+# Plot
+ggplot(plotdata_filtered, aes(x = sample_type, y = mz, fill = RSD)) +
+  geom_tile() + 
+  scale_fill_gradient2(low = "white", mid = "orange", high = "red", midpoint = 30) +
+  theme_minimal() +
+  theme(
+    axis.text.y = element_blank(), # Keep Y blank to avoid the text overlap
+    panel.grid = element_blank()
+  ) +
+  labs(
+    title = "RSD% Profile After QC-RSC Correction",
+    subtitle = "Features previously identified as >20% QC RSD",
+    x = "Sample Group",
+    y = "m/z Feature",
+    fill = "RSD %"
+  )
+```
+```{r}
+# 1. Check if the data frame actually has rows
+print(nrow(plotdata_final))
+
+# 2. Get the top 100 features by name to ensure the plot isn't too crowded
+top_features <- unique(plotdata_final$mz)[1:100]
+
+# 3. Plot without the strict filter
+ggplot(plotdata_final %>% filter(mz %in% top_features), 
+       aes(x = sample_type, y = mz, fill = RSD)) +
+  geom_tile() + 
+  scale_fill_gradient2(low = "white", mid = "orange", high = "red", midpoint = 30) +
+  theme_minimal() +
+  theme(axis.text.y = element_blank()) +
+  labs(title = "QC-RSC Corrected RSDs", subtitle = "Checking for data presence")
+```
+```{r}
+
+#now lets count missing vals
+
+# Count NAs or Zeros per group
+missing_stats <- long_corrected %>%
+  group_by(sample_type) %>%
+  summarise(
+    total_cells = n(),
+    missing_count = sum(intensity == 0 | is.na(intensity)),
+    percent_missing = (missing_count / total_cells) * 100
+  )
+
+print(missing_stats)
+```
+```{r}
+#lets filter for 80% 
+
+#Use the corrected matrix from the previous step
+#Filter peaks: Keep only if present in > 80% of QC samples
+
+filtered_matrix <- filter_peaks_by_fraction(
+  df = corrected_data, # Use the output from QCRSC
+  classes = sample_classes,
+  method = "QC", 
+  qc_label = "QC", 
+  min_frac = 0.8
+)
+
+message(paste("Features remaining after 80% rule:", nrow(filtered_matrix)))
+```
+```{r}
+#plot missing values
+
+#prepare data for missingness plot
+missing_map_data <- long_corrected %>%
+  mutate(is_missing = ifelse(intensity == 0 | is.na(intensity), "Missing", "Present")) %>%
+  filter(mz %in% unique(mz)[1:100]) # Look at top 100 features
+
+ggplot(missing_map_data, aes(x = sample_id, y = mz, fill = is_missing)) +
+  geom_tile() +
+  scale_fill_manual(values = c("Missing" = "black", "Present" = "lightgrey")) +
+  theme_minimal() +
+  theme(axis.text.y = element_blank()) +
+  labs(title = "Missing Value Map (Black = Missing)", 
+       x = "Injection Order (1-81)", 
+       y = "Features")
+```
+```{r}
+#the plot looks like one sample has some missing features lets look at which is causing this
+# Count missing values per sample
+sample_failure_check <- long_corrected %>%
+  group_by(sample_id, sample_type) %>%
+  summarise(
+    missing_count = sum(intensity == 0 | is.na(intensity)),
+    percent_missing = (missing_count / n()) * 100,
+    .groups = 'drop'
+  ) %>%
+  arrange(desc(percent_missing))
+
+#look at the top of the list
+head(sample_failure_check)
+
+#the highest percent is 34% missing
+
+```
+```{r}
+# install BiocManager if not present
+if (!requireNamespace("BiocManager", quietly = TRUE))
+    install.packages("BiocManager")
+
+# install structToolbox and dependencies
+BiocManager::install("structToolbox", dependencies=TRUE)
+```
+```{r}
+
+
+suppressPackageStartupMessages({
+    library(struct)
+    library(structToolbox)
+    library(ggplot2)
+    library(cowplot)
+    library(reshape2)
+    library(dplyr)
+    library(openxlsx)
+})
+
+library(struct)
+# fix bugged implementation in structToolbox
+```
+
+```{r}
+#lets prove if rsc is necessary
+
+library(pmp)
+#Calculate RSDs for Pre-Correction (from your 'wide_data')
+rsd_pre <- apply(peak_matrix, 2, function(x) (sd(x, na.rm=T)/mean(x, na.rm=T))*100)
+
+# Calculate RSDs for Post-Correction (from 'imputed_data')
+rsd_post <- apply(corrected_data, 2, function(x) (sd(x, na.rm=T)/mean(x, na.rm=T))*100)
+
+#Combine and Plot Density
+rsd_comp <- data.frame(
+  RSD = c(rsd_pre, rsd_post),
+  Status = rep(c("Pre-Correction", "Post-Correction"), each = length(rsd_pre))
+)
+
+ggplot(rsd_comp, aes(x = RSD, fill = Status)) +
+  geom_density(alpha = 0.5) +
+  xlim(0, 100) +
+  labs(title = "Proof of Correction: QC RSD Distribution", x = "RSD %", y = "Density") +
+  theme_minimal()
+```
+```{r}
+#Identify which features (columns) exist in the final imputed data
+surviving_features <- colnames(corrected_data)
+
+#Get the RAW RSDs only for those specific features
+# (Assuming 'peak_matrix' is your original wide matrix)
+rsd_pre_subset <- apply(peak_matrix[, surviving_features], 2, 
+                        function(x) (sd(x, na.rm=T)/mean(x, na.rm=T))*100)
+
+#Now get the POST RSDs for those same features
+rsd_post <- apply(corrected_data, 2, 
+                         function(x) (sd(x, na.rm=T)/mean(x, na.rm=T))*100)
+
+# lengths match (1033 each), so we can make the data frame
+rsd_comp <- data.frame(
+  RSD = c(rsd_pre_subset, rsd_post),
+  Status = rep(c("Pre-Correction", "Post-Correction"), each = length(rsd_post))
+)
+
+#Plot the Density
+# Remove the xlim(0, 100) and use a log scale to handle those huge RSDs
+ggplot(rsd_comp, aes(x = RSD, fill = Status)) +
+  geom_density(alpha = 0.5) +
+  scale_x_log10() + # This helps visualize 10% and 1000% on the same graph
+  theme_minimal() +
+  labs(title = "RSD Distribution: Evidence of Correction",
+       subtitle = "Note: X-axis is log-scaled due to high initial variance",
+       x = "RSD (%) - Log Scale", 
+       y = "Density")
+```
+```{r}
+# 1. First, filter out 'ghost' features that are missing in too many QCs
+# This ensures we only impute features that are actually reliable
+filtered_matrix <- pmp::filter_peaks_by_fraction(
+  df = corrected_data, 
+  classes = sample_classes,
+  method = "QC", 
+  qc_label = "QC", 
+  min_frac = 0.8
+)
+
+# 2. Use mv_imputation (the replacement for impute_zeros)
+# If your version doesn't have this, you can also use 'impute_knn' from the 'impute' package
+imputed_data <- pmp::mv_imputation(
+  df = filtered_matrix,
+  method = "knn"
+)
+```
+
+```{r}
+#wide vs long trasformation again
+
+# Ensure samples are rows and features are columns
+# Check: dim(imputed_data) should show [Samples, Features]
+# If it shows [9113, 25], you MUST transpose it:
+pca_input_ready <- t(imputed_data) 
+
+#Log transform
+pca_input_log <- log10(pca_input_ready + 1)
+
+#Remove zero-variance features
+pca_input_final <- pca_input_log[, apply(pca_input_log, 2, var) != 0]
+
+#then Run PCA
+pca_res <- prcomp(pca_input_final, scale. = TRUE)
+
+#Etract results - This will now have 25 rows
+pca_df <- as.data.frame(pca_res$x)
+
+# Attach your 25 group labels
+pca_df$Group <- sample_classes
+```
+
+```{r}
+# Calculate variance explained
+prop_var <- (pca_res$sdev^2) / sum(pca_res$sdev^2)
+
+# Create Scree Plot
+ggplot(data.frame(PC=1:10, Var=prop_var[1:10]), aes(x=PC, y=Var)) +
+  geom_bar(stat="identity", fill="steelblue") +
+  geom_line(group=1) +
+  geom_point() +
+  scale_x_continuous(breaks=1:10) +
+  theme_minimal() +
+  labs(title = "Scree Plot", 
+       x = "Principal Component", 
+       y = "Proportion of Variance Explained")
+```
+```{r}
+#Transpose the imputed data so Samples are Rows
+#Before this, check: dim(imputed_data) -> if it's (9113, 25), we transpose
+pca_matrix <- t(imputed_data)
+
+#Then log transform and remove features that don't change (zero variance)
+pca_matrix_log <- log10(pca_matrix + 1)
+pca_matrix_final <- pca_matrix_log[, apply(pca_matrix_log, 2, var) != 0]
+
+#Run PCA
+pca_res <- prcomp(pca_matrix_final, scale. = TRUE)
+
+#Then create the plot data (This will now have 25 rows)
+pca_df <- as.data.frame(pca_res$x)
+
+#Attache the groupses
+pca_df$Group <- sample_classes 
+
+#Plot the PCA Score Plot
+ggplot(pca_df, aes(x = PC1, y = PC2, color = Group)) +
+  geom_point(size = 4) +
+  stat_ellipse() + 
+  theme_minimal() +
+  labs(title = "PCA Score Plot",
+       subtitle = "Proving biological separation after QC-RSC",
+       x = "PC1 (80%)", y = "PC2 (~12%)")
+```
+```{r}
+
+#t tests
+
+#filter data for only biological samples
+bio_data <- pca_input_ready[sample_classes != "QC", ]
+bio_groups <- sample_classes[sample_classes != "QC"]
+
+#run T-tests across all features
+p_vals <- apply(bio_data, 2, function(x) {
+  t.test(x[bio_groups == "Cow"], x[bio_groups == "Sheep"])$p.value
+})
+
+#adjust for False Discovery Rate
+adj_p <- p.adjust(p_vals, method = "fdr")
+significant_features <- names(which(adj_p < 0.05))
+
+message(paste("Number of significant biomarkers found:", length(significant_features)))
+```
+
+```{r}
+library(pmp)
+#now lets compare pqn normalization if its needed.
+# 1. PQN Normalization
+# (Using pmp's pqn_normalization or a standard implementation)
+normalized_data <- pmp::pqn_normalisation(
+  df = imputed_data, 
+  classes = sample_classes, 
+  qc_label = "QC"
+)
+
+# 2. Compare Distributions (TIC Boxplots)
+# Prepare long data for 'Before'
+tic_before <- data.frame(Sample = rownames(imputed_data), 
+                         TIC = rowSums(imputed_data), Status = "Pre-Norm")
+# Prepare long data for 'After'
+tic_after <- data.frame(Sample = rownames(normalized_data), 
+                        TIC = rowSums(normalized_data), Status = "Post-Norm")
+
+ggplot(rbind(tic_before, tic_after), aes(x = Status, y = TIC, fill = Status)) +
+  geom_boxplot() +
+  theme_minimal() +
+  labs(title = "Effect of PQN Normalization on Total Signal")
+```
+```{r}
+#now run pca comparing plots post and pre-normalization
+
+# Function to get PCA results quickly
+get_pca_stats <- function(data) {
+  pca_ready <- log10(data + 1)
+  pca_ready <- pca_ready[, apply(pca_ready, 2, var) != 0]
+  prcomp(pca_ready, scale. = TRUE)
+}
+
+pca_pre  <- get_pca_stats(imputed_data)
+pca_post <- get_pca_stats(normalized_data)
+
+# Compare Scree Plots
+# Look for PC1 explaining even more variance after normalization
+
+
+```
+
+```{r}
+# 1. Filter out QCs to compare only the biological groups
+bio_mask <- sample_classes != "QC"
+bio_data <- normalized_data[bio_mask, ]
+bio_labels <- sample_classes[bio_mask]
+
+# 2. Run OPLS-DA (The function detects the groups automatically)
+plsda_res <- ropls::opls(x = bio_data, y = bio_labels)
+
+# 3. View the summary and diagnostic plots
+# This will show R2 (fit) and Q2 (predictability)
+print(plsda_res)
+```
+
+```{r}
+#we will need to transpose the data again
+
+# 1. Flip the data so samples are rows
+# If bio_data was [9113 features x 20 samples], 
+# bio_data_flipped will be [20 samples x 9113 features]
+bio_data_flipped <- t(bio_data)
+
+# 2. Check the match (These two numbers MUST be the same)
+print(nrow(bio_data_flipped))
+print(length(bio_labels))
+
+# 3. Run OPLS-DA again
+plsda_res <- ropls::opls(x = bio_data_flipped, y = bio_labels)
+```
+```{r}
+# Median RSD of QCs after Normalization
+qc_norm <- normalized_data[sample_classes == "QC", ]
+rsd_norm <- apply(qc_norm, 2, function(x) (sd(x)/mean(x))*100)
+median(rsd_norm, na.rm = TRUE)
+```
+```{r}
+#We can try doing a PCA Plot for before and after normalization
+if (!require("patchwork")) install.packages("patchwork")
+library(patchwork)
+library(ggplot2)
+
+#Function to generate a PCA plot correctly
+generate_pca <- function(data_matrix, labels, title_text) {
+  #Transpose so samples are rows
+  mat_t <- t(data_matrix)
+  
+  #Log transform and remove zero-variance features
+  mat_log <- log10(mat_t + 1)
+  mat_clean <- mat_log[, apply(mat_log, 2, var) != 0]
+  
+  #Run PCA
+  pca_res <- prcomp(mat_clean, scale. = TRUE)
+  pca_df <- as.data.frame(pca_res$x)
+  pca_df$Group <- labels
+  
+  #Calculate Variance for Labels
+  pc1_var <- round(summary(pca_res)$importance[2,1]*100, 1)
+  pc2_var <- round(summary(pca_res)$importance[2,2]*100, 1)
+  
+  #Create Plot
+  ggplot(pca_df, aes(x = PC1, y = PC2, color = Group)) +
+    geom_point(size = 3, alpha = 0.8) +
+    stat_ellipse(level = 0.95) +
+    theme_bw() +
+    labs(title = title_text,
+         x = paste0("PC1 (", pc1_var, "%)"),
+         y = paste0("PC2 (", pc2_var, "%)")) +
+    scale_color_manual(values = c("Cow" = "#E41A1C", "Sheep" = "#377EB8", "QC" = "#4DAF4A"))
+}
+
+# --- GENERATE THE PLOTS ---
+
+#Plot 1: Before Normalization (Imputed Data)
+p1 <- generate_pca(imputed_data, sample_classes, "A: Before Normalization")
+
+#Plot 2: After Normalization (Normalized Data)
+p2 <- generate_pca(normalized_data, sample_classes, "B: After Normalization (PQN)")
+
+#Then Display side-by-side
+p1 + p2 + plot_annotation(title = "Proof of Normalization Success",
+                          subtitle = "Note how the green QC dots tighten and biological separation clarifies")
+```
+
+```{r}
+#show significant features using statistics
+
+# First filter out QC samples to compare only biology
+bio_mask <- sample_classes != "QC"
+bio_data <- t(normalized_data)[bio_mask, ] # Ensure samples are rows
+bio_groups <- sample_classes[bio_mask]
+
+# Then calculate P-values (t-test) and Fold Change
+stats_results <- data.frame(mz = colnames(bio_data)) %>%
+  rowwise() %>%
+  mutate(
+    p_val = t.test(bio_data[bio_groups == "Cow", mz], 
+                   bio_data[bio_groups == "Sheep", mz])$p.value,
+    avg_cow = mean(bio_data[bio_groups == "Cow", mz]),
+    avg_sheep = mean(bio_data[bio_groups == "Sheep", mz]),
+    log2FC = log2(avg_sheep / avg_cow)
+  ) %>%
+  ungroup()
+
+#Now apply FDR correction (Multiple testing)
+stats_results$adj_p <- p.adjust(stats_results$p_val, method = "fdr")
+
+#Filter for high significance (p < 0.05 and |log2FC| > 1)
+top_features <- stats_results %>%
+  filter(adj_p < 0.05) %>%
+  arrange(adj_p)
+
+#Then show top 10 for annotation
+head(top_features, 10)
+```
+
+```{r}
+#lets plot a volcano plot for reference
+
+ggplot(stats_results, aes(x = log2FC, y = -log10(adj_p))) +
+  geom_point(aes(color = adj_p < 0.05), alpha = 0.5) +
+  geom_hline(yintercept = -log10(0.05), linetype = "dashed") +
+  geom_vline(xintercept = c(-1, 1), linetype = "dashed") +
+  theme_minimal() +
+  labs(title = "Volcano Plot: Cow vs. Sheep",
+       x = "Log2 Fold Change (Sheep/Cow)",
+       y = "-log10 Adjusted P-value") +
+  scale_color_manual(values = c("black", "red"))
+```
+```{r}
+#export the top 20 features to a CSV for easy copy-pasting into HMDB
+write.csv(head(top_features, 20), "Top_Features_for_HMDB.csv")
+```
+
+```{r}
+#create a search table for your top features
+annotation_targets <- top_features %>%
+  select(mz, adj_p, log2FC) %>%
+  mutate(Exp_CCS = 136.6) # Replace with actual CCS for each row
+
+# Write to CSV to upload to CCSbase.org for batch prediction
+write.csv(annotation_targets, "DIMS_Features_for_CCS_Prediction.csv")
+```
+

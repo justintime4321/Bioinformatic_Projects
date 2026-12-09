@@ -1,0 +1,89 @@
+---
+title: "SNR and Parameter Comparison"
+output: html_notebook
+---
+
+```{r}
+library(tidyverse)
+
+#we will need to transpose the excel csv files since mz is as a row in first column and samples are down in the first column as well
+
+
+process_transposed_ms <- function(filepath, snr_tag) {
+  df <- read_csv(filepath)
+  
+  # Ensure the first column is named 'sample_id'
+  colnames(df)[1] <- "sample_id"
+  
+  df %>%
+    # Pivot all columns EXCEPT sample_id
+    pivot_longer(
+      cols = -sample_id,           
+      names_to = "mz", 
+      values_to = "intensity"
+    ) %>%
+    mutate(
+      # Convert mz to numeric since it was a column header (string)
+      mz = as.numeric(mz),
+      snr_level = snr_tag,
+      sample_type = case_when(
+        str_detect(sample_id, "_S")  ~ "Sheep",
+        str_detect(sample_id, "_C")  ~ "Cow",
+        str_detect(sample_id, "QC")  ~ "QC",
+        str_detect(sample_id, "_B")  ~ "Blank",
+        TRUE                         ~ "Unclassified"
+      )
+    ) %>%
+    filter(intensity > 0)
+}
+
+# Load both files
+data_snr3 <- process_transposed_ms("Galaxy1010-DataSetSampleFilter.csv", "SNR 3")
+data_snr6 <- process_transposed_ms("Galaxy1137-DataSetSNR6.csv", "SNR 6")
+
+full_data <- bind_rows(data_snr3, data_snr6)
+```
+```{r}
+#then plot using a peak disappearance plot that shows which m/z peaks are removed changing from snr3 to 6
+
+# Select one Sheep sample to look at closely
+one_sample_id <- full_data %>% 
+  filter(sample_type == "Sheep") %>% 
+  pull(sample_id) %>% 
+  dplyr::first()
+
+one_sample_data <- full_data %>% filter(sample_id == one_sample_id)
+
+ggplot(one_sample_data, aes(x = mz, y = intensity, color = snr_level)) +
+  geom_segment(aes(xend = mz, yend = 0), alpha = 0.6) +
+  # Facet by SNR level so they are one above the other
+  facet_wrap(~snr_level, ncol = 1) + 
+  theme_minimal() +
+  labs(title = paste("Filtering Effect on Sample:", one_sample_id),
+       subtitle = "Comparing peaks retained at SNR 3 vs SNR 6",
+       x = "m/z", y = "Intensity")
+```
+```{r}
+# Summarize how many peaks are left on average per group
+survival_summary <- full_data %>%
+  group_by(snr_level, sample_type) %>%
+  summarise(avg_peaks = n() / n_distinct(sample_id), .groups = "drop") %>%
+  pivot_wider(names_from = snr_level, values_from = avg_peaks) %>%
+  mutate(percent_kept = (`SNR 6` / `SNR 3`) * 100)
+
+print(survival_summary)
+```
+```{r}
+# Find peaks that exist in SNR 3 but NOT in SNR 6
+deleted_peaks <- data_snr3 %>%
+  anti_join(data_snr6, by = c("sample_id", "mz"))
+
+ggplot(deleted_peaks, aes(x = mz, y = intensity, color = sample_type)) +
+  geom_point(alpha = 0.3, size = 0.5) +
+  theme_minimal() +
+  scale_y_log10() +
+  labs(title = "Peaks Removed by SNR 6 Filter",
+       subtitle = "Are there any high-intensity peaks being deleted?",
+       x = "m/z", y = "Log10 Intensity")
+```
+
